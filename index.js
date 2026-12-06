@@ -1,6 +1,11 @@
 import 'dotenv/config';
 import fs from "fs";
-import makeWASocket, { useMultiFileAuthState, fetchLatestBaileysVersion, DisconnectReason } from "@whiskeysockets/baileys";
+import makeWASocket, {
+    useMultiFileAuthState,
+    fetchLatestBaileysVersion,
+    DisconnectReason,
+    Browsers
+} from "@whiskeysockets/baileys";
 import { Boom } from "@hapi/boom";
 import express from "express";
 import QRCode from "qrcode";
@@ -20,13 +25,23 @@ let statusConexao = "Iniciando...";
 let sock = null;
 let reconectando = false;
 let conexaoEmAndamento = false;
+let tentativas405 = 0;
 
 const obterGrupos = (envVar) => new Set(process.env[envVar]?.split(",").map(id => id.trim()).filter(id => id) || []);
 
-function agendarReconexao(delayMs = 3000) {
+function limparSessao() {
+    try {
+        fs.rmSync(AUTH_DIR, { recursive: true, force: true });
+        console.log("🧹 Pasta de sessão removida.");
+    } catch (err) {
+        console.error("⚠️ Erro ao remover pasta de sessão:", err);
+    }
+}
+
+function agendarReconexao(delayMs = 5000) {
     if (reconectando) return;
     reconectando = true;
-    console.log(`⏳ Agendando nova tentativa de conexão em ${delayMs / 1000}s...`);
+    console.log(`⏳ Agendando nova tentativa de conexão em ${Math.round(delayMs / 1000)}s...`);
     setTimeout(() => {
         reconectando = false;
         conectarWhatsApp();
@@ -78,7 +93,7 @@ async function obterVersaoWhatsApp() {
         return version;
     } catch (err) {
         console.warn("⚠️ Falha ao buscar versão mais recente, usando versão padrão:", err.message);
-        return undefined; // Deixa o Baileys usar sua versão embutida
+        return undefined;
     }
 }
 
@@ -103,7 +118,7 @@ async function conectarWhatsApp() {
             ...(version ? { version } : {}),
             auth: state,
             logger: pino({ level: "warn" }),
-            browser: ["JK Universitário", "Chrome", "1.0.0"],
+            browser: Browsers.ubuntu("Chrome"),
             markOnlineOnConnect: true
         });
 
@@ -113,11 +128,12 @@ async function conectarWhatsApp() {
         socketAtual.ev.on("creds.update", saveCreds);
 
         socketAtual.ev.on("connection.update", (update) => {
-            if (sock !== socketAtual) return; // Ignora eventos de sockets antigos
+            if (sock !== socketAtual) return;
 
             const { connection, lastDisconnect, qr } = update;
 
             if (qr) {
+                tentativas405 = 0;
                 ultimoQR = qr;
                 statusConexao = "Aguardando leitura do QR Code";
                 console.log("📱 [4/4] QR Code gerado! Acesse a URL do servidor para escanear.");
@@ -135,15 +151,23 @@ async function conectarWhatsApp() {
                 console.log(`❌ Conexão fechada. Motivo: ${motivo} | Detalhes: ${mensagemErro}`);
 
                 if (motivo === DisconnectReason.loggedOut) {
-                    console.log("🧹 Sessão deslogada (loggedOut). Removendo pasta de autenticação...");
-                    fs.rmSync(AUTH_DIR, { recursive: true, force: true });
+                    tentativas405 = 0;
+                    console.log("🧹 Sessão deslogada (loggedOut). Limpando credenciais...");
+                    limparSessao();
                     statusConexao = "Sessão expirada - Gerando novo QR...";
-                    agendarReconexao(3000);
+                    agendarReconexao(5000);
+                } else if (motivo === 405) {
+                    tentativas405 += 1;
+                    // Espera progressiva (30s, 60s, até 120s) para não ficar em loop rápido no 405
+                    const esperaMs = Math.min(30000 * tentativas405, 120000);
+                    statusConexao = `Bloqueio/Falha 405 (tentativa ${tentativas405}) - Aguardando ${Math.round(esperaMs / 1000)}s...`;
+                    agendarReconexao(esperaMs);
                 } else {
                     statusConexao = "Reconectando...";
-                    agendarReconexao(3000);
+                    agendarReconexao(5000);
                 }
             } else if (connection === "open") {
+                tentativas405 = 0;
                 ultimoQR = null;
                 statusConexao = "Conectado";
                 console.log("✅✅ WHATSAPP CONECTADO!");
@@ -211,7 +235,7 @@ async function conectarWhatsApp() {
         conexaoEmAndamento = false;
         console.error("🔥 Erro fatal ao iniciar WhatsApp:", err);
         statusConexao = "Erro ao iniciar - Tentando novamente...";
-        agendarReconexao(5000);
+        agendarReconexao(8000);
     }
 }
 
